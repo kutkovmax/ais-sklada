@@ -1,0 +1,171 @@
+{
+  "recorded_at_utc": "2026-12-06T11:06:44.040049+00:00",
+  "server": "PostgreSQL 16.15, compiled by Visual C++ build 1944, 64-bit",
+  "settings": {
+    "jit": "off",
+    "max_parallel_workers_per_gather": 0,
+    "work_mem": "16MB",
+    "shared_buffers": "128MB"
+  },
+  "counts": {
+    "material_categories": 3,
+    "units": 3,
+    "materials": 241,
+    "shops": 6,
+    "locations": 48,
+    "receipts": 12001,
+    "receipt_lines": 12001,
+    "lots": 12001,
+    "stock_balances": 24001,
+    "issue_requests": 12000,
+    "issue_request_lines": 15600,
+    "issues": 8400,
+    "issue_lines": 8400,
+    "stock_movements": 49033
+  },
+  "size": 12000,
+  "seed": 42,
+  "runs": 7,
+  "discrepancies": 0,
+  "queries": {
+    "stock_by_sku": {
+      "params": {
+        "sku": "MET-0001"
+      },
+      "indexes": "CREATE INDEX ix_receipt_lines_material ON receipt_lines (material_id, id);",
+      "before": {
+        "plan_file": "stock_by_sku.before.json",
+        "ms": 3.343,
+        "run_ms": [
+          5.344,
+          3.221,
+          3.868,
+          3.591,
+          3.128,
+          3.343,
+          3.045
+        ],
+        "buffers": {
+          "Shared Hit Blocks": 408,
+          "Shared Read Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        },
+        "rows": 1
+      },
+      "after": {
+        "plan_file": "stock_by_sku.after.json",
+        "ms": 0.391,
+        "run_ms": [
+          0.427,
+          0.479,
+          0.42,
+          0.386,
+          0.39,
+          0.391,
+          0.366
+        ],
+        "buffers": {
+          "Shared Hit Blocks": 309,
+          "Shared Read Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        },
+        "rows": 1
+      }
+    },
+    "approved_queue": {
+      "params": {},
+      "indexes": "CREATE INDEX ix_issue_requests_approved ON issue_requests (approved_at, id) WHERE status = 'APPROVED';\nCREATE INDEX ix_issue_request_lines_request ON issue_request_lines (request_id);",
+      "before": {
+        "plan_file": "approved_queue.before.json",
+        "ms": 64.037,
+        "run_ms": [
+          61.942,
+          64.169,
+          64.037,
+          65.671,
+          62.08,
+          63.379,
+          64.956
+        ],
+        "buffers": {
+          "Shared Hit Blocks": 5752,
+          "Shared Read Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        },
+        "rows": 48
+      },
+      "after": {
+        "plan_file": "approved_queue.after.json",
+        "ms": 0.336,
+        "run_ms": [
+          0.357,
+          0.336,
+          0.402,
+          0.383,
+          0.327,
+          0.303,
+          0.33
+        ],
+        "buffers": {
+          "Shared Hit Blocks": 243,
+          "Shared Read Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        },
+        "rows": 48
+      }
+    },
+    "lot_location_history": {
+      "params": {
+        "lot_id": 2,
+        "start": "2025-01-05T09:00:00Z",
+        "end": "2025-03-01T00:00:00Z",
+        "location_id": 42
+      },
+      "indexes": "CREATE INDEX ix_stock_movements_lot_time ON stock_movements (lot_id, moved_at, id);",
+      "before": {
+        "plan_file": "lot_location_history.before.json",
+        "ms": 37.069,
+        "run_ms": [
+          35.218,
+          37.415,
+          37.483,
+          37.304,
+          36.603,
+          37.069,
+          36.132
+        ],
+        "buffers": {
+          "Shared Hit Blocks": 2144,
+          "Shared Read Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        },
+        "rows": 3
+      },
+      "after": {
+        "plan_file": "lot_location_history.after.json",
+        "ms": 0.115,
+        "run_ms": [
+          0.115,
+          0.122,
+          0.128,
+          0.12,
+          0.111,
+          0.112,
+          0.107
+        ],
+        "buffers": {
+          "Shared Hit Blocks": 17,
+          "Shared Read Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        },
+        "rows": 3
+      }
+    }
+  }
+}
