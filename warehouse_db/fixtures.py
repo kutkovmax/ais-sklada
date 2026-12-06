@@ -159,6 +159,10 @@ def generated(size, seed):
 def load(conn, data, *, legacy=False):
     counts = {table: len(rows) for table, rows in data.rows.items()}
     with conn.transaction():
+        guarded = conn.execute('SELECT max(version) >= 4 AS enabled FROM schema_migrations').fetchone()['enabled']
+        line_tables = ('receipt_lines', 'issue_request_lines') if guarded else ()
+        for table in line_tables:
+            conn.execute(sql.SQL('ALTER TABLE {} DISABLE TRIGGER draft_lines').format(sql.Identifier(table)))
         with conn.cursor() as cursor:
             for table, names in COLUMNS.items():
                 columns = names.split()
@@ -177,6 +181,8 @@ def load(conn, data, *, legacy=False):
                     schema, _, name = sequence.partition('.')
                     cursor.execute(sql.SQL('ALTER SEQUENCE {} RESTART WITH {}').format(
                         sql.Identifier(schema, name), sql.Literal(len(rows) + 1)))
+        for table in line_tables:
+            conn.execute(sql.SQL('ALTER TABLE {} ENABLE TRIGGER draft_lines').format(sql.Identifier(table)))
         if discrepancies(conn):
             raise ValueError('Fixture movements and balances differ')
     return counts

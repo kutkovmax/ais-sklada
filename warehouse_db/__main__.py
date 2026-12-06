@@ -15,7 +15,7 @@ def main():
     parser.add_argument('--schema', default='warehouse')
     actions = parser.add_subparsers(dest='action', required=True)
     migration = actions.add_parser('migrate')
-    migration.add_argument('--target', type=int, choices=(1, 2, 3))
+    migration.add_argument('--target', type=int, choices=(1, 2, 3, 4))
     fixture = actions.add_parser('load')
     fixture.add_argument('dataset', choices=('control', *DEFAULT_SIZES))
     fixture.add_argument('--size', type=int, help='Number of receipt scenarios')
@@ -51,6 +51,8 @@ def main():
                 versions = conn.execute('SELECT max(version) AS version FROM schema_migrations').fetchone()
                 if args.legacy and versions['version'] != 1:
                     parser.error('--legacy requires a schema at migration 001')
+                if args.replace and versions['version'] >= 4:
+                    conn.execute('TRUNCATE operation_audit RESTART IDENTITY')
                 counts = load(conn, data, legacy=args.legacy)
                 if args.replace and versions['version'] >= 3:
                     conn.execute('REFRESH MATERIALIZED VIEW mv_daily_consumption WITH NO DATA')

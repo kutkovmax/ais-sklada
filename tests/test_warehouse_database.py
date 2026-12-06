@@ -1,8 +1,6 @@
-import os
 import unittest
 from datetime import date, timedelta
 from decimal import Decimal
-from pathlib import Path
 from uuid import uuid4
 
 from psycopg import errors, sql
@@ -24,7 +22,10 @@ class WarehouseDatabaseTest(unittest.TestCase):
         migrate(cls.conn, cls.schema, 2)
         cls.after = cls.snapshot()
         cls.default_thresholds = cls.conn.execute('SELECT min_stock FROM materials ORDER BY id').fetchall()
+        migrate(cls.conn, cls.schema, 3)
+        cls.version_three = cls.snapshot()
         migrate(cls.conn, cls.schema)
+        cls.version_four = cls.snapshot()
         for row in control().rows['materials']:
             cls.conn.execute('UPDATE materials SET min_stock = %s WHERE id = %s', (row[-1], row[0]))
 
@@ -44,6 +45,7 @@ class WarehouseDatabaseTest(unittest.TestCase):
         return self.conn.execute(read_sql('reports', name), params or None).fetchall()
 
     def test_migration_on_populated_schema(self):
+        self.assertEqual(self.version_three, self.version_four)
         self.assertEqual(self.before, self.after)
         self.assertEqual(self.default_thresholds, [{'min_stock': Decimal('0.000')}] * 3)
         with self.assertRaises(errors.CheckViolation):
@@ -51,7 +53,7 @@ class WarehouseDatabaseTest(unittest.TestCase):
         with self.assertRaises(errors.CheckViolation):
             self.conn.execute("UPDATE materials SET min_stock = 'NaN' WHERE sku = 'ROD'")
         migrate(self.conn, self.schema)
-        self.assertEqual(self.conn.execute('SELECT count(*) AS n FROM schema_migrations').fetchone()['n'], 3)
+        self.assertEqual(self.conn.execute('SELECT count(*) AS n FROM schema_migrations').fetchone()['n'], 4)
 
     def test_stock_by_sku(self):
         self.assertEqual(self.report('stock_by_sku', sku='ROD'), [dict(
@@ -109,7 +111,7 @@ class WarehouseDatabaseTest(unittest.TestCase):
 
     def test_materialized_view_refresh(self):
         def cached():
-            return self.conn.execute('SELECT quantity FROM mv_daily_consumption WHERE material_id = 1').fetchone()['quantity']
+            return self.conn.execute('SELECT sum(quantity) AS quantity FROM mv_daily_consumption WHERE material_id = 1').fetchone()['quantity']
 
         refresh = read_sql('maintenance', 'refresh_daily_consumption')
         with self.conn.transaction(force_rollback=True):
@@ -123,16 +125,19 @@ class WarehouseDatabaseTest(unittest.TestCase):
             self.assertEqual(cached(), 75)
             self.assertGreater(self.conn.execute('SELECT as_of FROM refresh_daily_consumption').fetchone()['as_of'], prior)
 
-    @unittest.skipUnless(os.environ.get('WAREHOUSE_OPERATIONS_ADAPTER'), 'team operation adapter unavailable')
     def test_team_operations(self):
         schema = f'warehouse_test_{uuid4().hex}'
         try:
             migrate(self.conn, schema)
-            self.conn.execute(Path(os.environ['WAREHOUSE_OPERATIONS_ADAPTER']).read_text(encoding='utf-8'))
+            self.conn.execute(read_sql('fixtures', 'draft_receipt'))
+            self.conn.execute(read_sql('fixtures', 'operations'))
             self.assertEqual(discrepancies(self.conn), [])
             rows = self.report('stock_by_sku', sku='ROD')
             self.assertEqual([(r['address'], r['quantity']) for r in rows], [('Б-02-03', 30)])
-            rows = self.report('monthly_consumption', sku='ROD', month_from='2025-01-01', month_to='2025-03-01')
+            period = self.conn.execute("""SELECT m::date AS month_from,
+                (m + interval '2 months')::date AS month_to FROM
+                (SELECT date_trunc('month',posted_at AT TIME ZONE 'Europe/Moscow') m FROM issues) t""").fetchone()
+            rows = self.report('monthly_consumption', sku='ROD', **period)
             self.assertEqual([r['quantity'] for r in rows], [70, 0])
         finally:
             self.conn.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
