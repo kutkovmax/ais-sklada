@@ -53,7 +53,7 @@ class WarehouseDatabaseTest(unittest.TestCase):
         with self.assertRaises(errors.CheckViolation):
             self.conn.execute("UPDATE materials SET min_stock = 'NaN' WHERE sku = 'ROD'")
         migrate(self.conn, self.schema)
-        self.assertEqual(self.conn.execute('SELECT count(*) AS n FROM schema_migrations').fetchone()['n'], 4)
+        self.assertEqual(self.conn.execute('SELECT count(*) AS n FROM schema_migrations').fetchone()['n'], 5)
 
     def test_stock_by_sku(self):
         self.assertEqual(self.report('stock_by_sku', sku='ROD'), [dict(

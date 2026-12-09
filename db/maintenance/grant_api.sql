@@ -4,7 +4,8 @@ SET LOCAL search_path TO :"schema", pg_catalog;
 GRANT USAGE ON SCHEMA :"schema" TO :"api_role";
 GRANT SELECT ON material_categories,units,materials,shops,locations,receipts,receipt_lines,lots,
  stock_balances,issue_requests,issue_request_lines,issues,issue_lines,stock_movements,
- v_stock_by_location,v_issue_request_progress,mv_daily_consumption,refresh_daily_consumption TO :"api_role";
+ v_stock_by_location,v_issue_request_progress,mv_daily_consumption,refresh_daily_consumption,
+ app_users TO :"api_role";
 GRANT INSERT(number) ON receipts TO :"api_role";
 GRANT INSERT(number,shop_id), UPDATE(status) ON issue_requests TO :"api_role";
 GRANT INSERT(receipt_id,material_id,quantity,location_id), UPDATE(receipt_id,material_id,quantity,location_id),
