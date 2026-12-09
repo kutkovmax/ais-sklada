@@ -1,7 +1,7 @@
 # Склад-МехПром — АИС центрального склада машиностроительного предприятия
 
 Информационная система учёта материалов на центральном складе машиностроительного предприятия:
-- **PostgreSQL 16** — схема, миграции `001`–`005`, транзакционные функции `post_receipt`, `transfer_stock`, `post_issue` (FIFO, строгие блокировки, аудит, защита проведённых документов), 8 SQL-отчётов и материализованное представление дневного расхода.
+- **PostgreSQL 16** — схема, миграции `001`–`007`, транзакционные функции `post_receipt`, `transfer_stock`, `post_issue` (FIFO, строгие блокировки, аудит, защита проведённых документов), 8 SQL-отчётов и материализованное представление дневного расхода.
 - **FastAPI** — типизированный REST API с OpenAPI, JWT-аутентификацией, ролевым разграничением доступа (RBAC) и изоляцией по цехам, пакетным атомарным CSV-импортом черновиков прихода и всеми 8 готовыми отчётами + кэшем дневного расхода.
 - **Docker Compose** — запуск PostgreSQL и FastAPI с чистого и существующего тома с отдельным шагом инициализации (создание роли API, миграции, выдача прав `grant_api.sql`, идемпотентная загрузка базовых справочников и демо-пользователей).
 
@@ -9,7 +9,7 @@
 
 ## Быстрый старт (Docker Compose)
 
-1. Создайте файл переменных окружения из шаблона и при необходимости измените пароли и `WAREHOUSE_JWT_SECRET`:
+1. Создайте `.env` из шаблона и задайте свои значения `POSTGRES_PASSWORD`, `WAREHOUSE_API_PASSWORD` и `WAREHOUSE_JWT_SECRET`. Независимые значения можно сгенерировать командой `openssl rand -hex 32`. Для демонстрационного сценария также задайте `WAREHOUSE_SEED_DEMO=true` и собственный `WAREHOUSE_DEMO_PASSWORD`.
 
 ```bash
 cp .env.example .env
@@ -71,7 +71,7 @@ docker compose up --build -d
 
 ### Две роли PostgreSQL
 1. **Владелец схемы (`POSTGRES_USER=warehouse` / `WAREHOUSE_DSN`)** — применяет миграции (`migrate`), выдаёт права (`db/maintenance/grant_api.sql`), создаёт пользователей (`warehouse_api.seed`), загружает фикстуры (`load`), выполняет сверку (`reconcile`) и обновляет материализованное представление (`refresh`).
-2. **Непривилегированный логин API (`WAREHOUSE_API_USER=warehouse_api` / `WAREHOUSE_API_DSN`)** — используется сервисом FastAPI. Имеет только права из [db/maintenance/grant_api.sql](db/maintenance/grant_api.sql): `SELECT` по справочникам, документам, представлениям, `app_users`; создание черновиков `receipts`/`issue_requests` и правка их строк; `UPDATE(status)` у `issue_requests`; `EXECUTE` на `post_receipt`, `transfer_stock`, `post_issue`. Прямая запись в `stock_balances`, `stock_movements`, `lots`, `issues`, `operation_audit` и `app_users` **запрещена на уровне PostgreSQL (`42501`)**.
+2. **Непривилегированный логин API (`WAREHOUSE_API_USER=warehouse_api` / `WAREHOUSE_API_DSN`)** — используется сервисом FastAPI. Имеет только права из [db/maintenance/grant_api.sql](db/maintenance/grant_api.sql): `SELECT` по справочникам, документам, представлениям, `app_users`; создание, переименование и удаление черновиков `receipts`/`issue_requests` и правка их строк; запись в справочники материалов, ячеек и цехов; `UPDATE(status)` у `issue_requests`; `EXECUTE` на `post_receipt`, `transfer_stock`, `post_issue`. Прямая запись в `stock_balances`, `stock_movements`, `lots`, `issues`, `operation_audit` и `app_users` **запрещена на уровне PostgreSQL (`42501`)**.
 
 ### Аутентификация и JWT
 - Пароли пользователей хранятся в таблице `app_users` (миграция `005_app_users.sql`) в виде стойких `scrypt`-хешей (`n=16384, r=8, p=1`, случайная соль 16 байт).
@@ -83,7 +83,7 @@ docker compose up --build -d
 
 ### Демонстрационные пользователи
 
-Создаются идемпотентно командой `python -m warehouse_api.seed --schema warehouse` (автоматически в `db-init`). Пароль по умолчанию берётся из `WAREHOUSE_DEMO_PASSWORD` (в `.env.example` — `DemoPass123!`):
+Создаются идемпотентно командой `python -m warehouse_api.seed --schema warehouse` (автоматически в `db-init`). Пароль задаётся через `WAREHOUSE_DEMO_PASSWORD`. Автоматическое создание включается через `WAREHOUSE_SEED_DEMO=true`. Если том уже содержит демо-аккаунты, задайте новый пароль явно командой `python -m warehouse_api.seed --users-only --rotate-demo-passwords` от имени владельца.
 
 | Логин | Роль | Цех | Назначение |
 |---|---|---|---|
@@ -97,9 +97,9 @@ docker compose up --build -d
 
 | Роль | Справочники и остатки | Приход и CSV-импорт | Перемещение | Заявки | Отпуск и разбивка | Отчёты |
 |---|---|---|---|---|---|---|
-| `SHOP_EMPLOYEE` | Материалы, ячейки, остатки, **только свой цех** | Нет | Нет | Создание/правка черновика, подача, чтение **только своего цеха** | Чтение **только своего цеха** | Нет |
-| `WAREHOUSE_HEAD` | Все | Чтение | Нет | Чтение всех; согласование (`approve`), отклонение (`reject`) | Чтение всех | Все 8 отчётов + `daily-consumption` |
-| `STOREKEEPER` | Все | Черновики, правка строк, CSV-импорт, `post` | `POST /api/v1/transfers` | Чтение всех | Проведение (`issue`), чтение всех | `stock-by-sku`, `below-min-stock`, `approved-queue`, `aged-lots`, `lot-location-history` |
+| `SHOP_EMPLOYEE` | Материалы, ячейки, остатки, **только свой цех** | Нет | Нет | CRUD черновика, подача, чтение **только своего цеха** | Чтение **только своего цеха** | Нет |
+| `WAREHOUSE_HEAD` | Чтение остатков, управление материалами, ячейками и цехами | Чтение | Нет | Чтение всех; согласование (`approve`), отклонение (`reject`) | Чтение всех | Все 8 отчётов + `daily-consumption` |
+| `STOREKEEPER` | Все | CRUD черновиков и строк, CSV-импорт, `post` | `POST /api/v1/transfers` | Чтение всех | Проведение (`issue`), чтение всех | `stock-by-sku`, `below-min-stock`, `approved-queue`, `aged-lots`, `lot-location-history` |
 | `ANALYST` | Все | Чтение | Нет | Чтение всех | Чтение всех | Все 8 отчётов + `daily-consumption` |
 
 ---
@@ -155,24 +155,26 @@ docker compose up --build -d
 
 ## Демонстрационный сценарий (контрольный прогон до 30 кг в `Б-02-03`)
 
-Ниже приведён полный сценарий работы на чистой схеме `warehouse` после `docker compose up --build -d`:
+Сценарий рассчитан на чистую схему `warehouse` с включённым демонаполнением после `docker compose up --build -d`.
 **вход → CSV-импорт черновика (100 кг `ROD` в `А-02-03`) → проведение прихода → перемещение 40 кг в `Б-02-03` → заявка цеха на 70 кг и согласование → отпуск → просмотр разбивки и остатка (30 кг в `Б-02-03`) → сверка `reconcile` (`[]`) → обновление кэша и отчёты.**
 
 ```bash
 BASE="http://localhost:8000"
 
 # 1. Вход кладовщика, сотрудника цеха MECH и начальника склада
-STORE_TOKEN=$(curl -sS -X POST "$BASE/api/v1/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"storekeeper","password":"DemoPass123!"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+read -rs -p 'Пароль демо-пользователей: ' WAREHOUSE_DEMO_PASSWORD
+printf '\n'
+export WAREHOUSE_DEMO_PASSWORD
 
-MECH_TOKEN=$(curl -sS -X POST "$BASE/api/v1/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"shop_mech","password":"DemoPass123!"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
-
-HEAD_TOKEN=$(curl -sS -X POST "$BASE/api/v1/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"head","password":"DemoPass123!"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+login() {
+  python3 -c 'import json, os, sys; print(json.dumps({"username": sys.argv[1], "password": os.environ["WAREHOUSE_DEMO_PASSWORD"]}))' "$1" |
+    curl -fsS -X POST "$BASE/api/v1/auth/login" -H "Content-Type: application/json" --data-binary @- |
+    python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])'
+}
+STORE_TOKEN=$(login storekeeper)
+MECH_TOKEN=$(login shop_mech)
+HEAD_TOKEN=$(login head)
+unset WAREHOUSE_DEMO_PASSWORD
 
 # 2. CSV-импорт черновика прихода (100 кг ROD в А-02-03)
 RECEIPT_ID=$(curl -sS -X POST "$BASE/api/v1/imports/receipts-csv" \
@@ -251,13 +253,13 @@ source .venv/bin/activate
 python -m pip install -r requirements-api.txt
 ```
 
-Настройка переменных окружения (владелец и непривилегированный логин API):
+Настройте пароли обеих ролей в локальном `.pgpass` и экспортируйте `WAREHOUSE_DEMO_PASSWORD`, если нужны демо-пользователи. Затем задайте параметры подключения.
 
 ```bash
-export WAREHOUSE_DSN="host=127.0.0.1 port=5432 dbname=warehouse user=warehouse password=warehouse"
-export WAREHOUSE_API_DSN="host=127.0.0.1 port=5432 dbname=warehouse user=warehouse_api password=warehouse_api"
+export WAREHOUSE_DSN="host=127.0.0.1 port=5432 dbname=warehouse user=warehouse"
+export WAREHOUSE_API_DSN="host=127.0.0.1 port=5432 dbname=warehouse user=warehouse_api"
 export WAREHOUSE_SCHEMA="warehouse"
-export WAREHOUSE_JWT_SECRET="local-dev-secret-at-least-32-characters-long"
+export WAREHOUSE_JWT_SECRET="$(openssl rand -hex 32)"
 ```
 
 Основные команды управления БД (из корня репозитория):
@@ -287,13 +289,16 @@ uvicorn warehouse_api.asgi:app --host 0.0.0.0 --port 8000 --reload
 ## Список API-эндпоинтов
 
 - **Система и аутентификация:** `GET /health`, `POST /api/v1/auth/login`, `POST /api/v1/auth/token`, `GET /api/v1/auth/me`
-- **Справочники и остатки:** `GET /api/v1/materials`, `GET /api/v1/locations`, `GET /api/v1/shops`, `GET /api/v1/stock`
-- **Приход:** `GET /api/v1/receipts`, `POST /api/v1/receipts`, `GET /api/v1/receipts/{id}`, `PUT/POST /api/v1/receipts/{id}/lines`, `PATCH/DELETE /api/v1/receipts/{id}/lines/{line_id}`, `POST /api/v1/receipts/{id}/post`
+- **Справочники и остатки:** списки `/api/v1/materials`, `/api/v1/locations`, `/api/v1/shops`, `GET /api/v1/stock`. Для трёх справочников есть `GET /{id}`, а начальник склада может использовать `POST`, `PUT /{id}` и `DELETE /{id}`. Ссылки из складских документов блокируют удаление.
+- **Приход:** `GET /api/v1/receipts`, `POST /api/v1/receipts`, `GET/PATCH/DELETE /api/v1/receipts/{id}`, `PUT/POST /api/v1/receipts/{id}/lines`, `PATCH/DELETE /api/v1/receipts/{id}/lines/{line_id}`, `POST /api/v1/receipts/{id}/post`
 - **Пакетный CSV-импорт:** `POST /api/v1/imports/receipts-csv`
 - **Перемещение:** `POST /api/v1/transfers`
-- **Заявки:** `GET /api/v1/requests`, `POST /api/v1/requests`, `GET /api/v1/requests/{id}`, `PUT/POST /api/v1/requests/{id}/lines`, `PATCH/DELETE /api/v1/requests/{id}/lines/{line_id}`, `POST /api/v1/requests/{id}/submit`, `POST /api/v1/requests/{id}/approve`, `POST /api/v1/requests/{id}/reject`, `POST /api/v1/requests/{id}/issue`
+- **Заявки:** `GET /api/v1/requests`, `POST /api/v1/requests`, `GET/PATCH/DELETE /api/v1/requests/{id}`, `PUT/POST /api/v1/requests/{id}/lines`, `PATCH/DELETE /api/v1/requests/{id}/lines/{line_id}`, `POST /api/v1/requests/{id}/submit`, `POST /api/v1/requests/{id}/approve`, `POST /api/v1/requests/{id}/reject`, `POST /api/v1/requests/{id}/issue`
 - **Отпуски:** `GET /api/v1/issues`, `GET /api/v1/issues/{id}`
 - **8 SQL-отчётов и кэш:** `GET /api/v1/reports/stock-by-sku`, `below-min-stock`, `approved-queue`, `aged-lots`, `consumption-by-shop`, `lot-location-history`, `monthly-consumption`, `shop-fulfillment`, `daily-consumption`
+
+
+Списки справочников, остатков, приходов, заявок и отпусков принимают `limit` (от 1 до 500, по умолчанию 100), `offset` (по умолчанию 0), `sort_by` и `sort_order=asc|desc`. Допустимые поля зависят от списка. Например, `GET /api/v1/materials?sort_by=sku&sort_order=desc&limit=10&offset=0`. Заголовок документа можно переименовать или удалить только в статусе `DRAFT`. При удалении заголовка строки удаляются в той же транзакции.
 
 ---
 
@@ -304,5 +309,7 @@ uvicorn warehouse_api.asgi:app --host 0.0.0.0 --port 8000 --reload
 - **Пакетный атомарный CSV-импорт:** `POST /api/v1/imports/receipts-csv` с проверкой кодировки/размера/заголовка/справочников/`Decimal` (`numeric(18,3)` без округления), отчётом об ошибках по номеру строки и полю, полным откатом при ошибке или конфликте номера, готовыми CSV-примерами в `examples/`.
 - **Подключение готовой аналитики:** все 8 SQL-отчётов через `warehouse_db.db.read_sql()` с валидацией полуоткрытых интервалов `[start, end)`, границ месяцев и `days`, а также `GET /api/v1/reports/daily-consumption` в `REPEATABLE READ` с обработкой `as_of = NULL`.
 - **Инфраструктура, документация и тестирование:** `Dockerfile`, `docker-compose.yml`, `docker/init.sh`, `.env.example`, обновление [docs/database/contract.md](docs/database/contract.md), общий `README.md` и комплексные интеграционные тесты API в `tests/test_api.py`.
+
+Индивидуальные пояснительные записки доступны для [участника № 1](docs/database/warehouse-db-note.docx), [участника № 2](docs/database/warehouse-participant-2-note.docx) и [участника № 3](docs/database/warehouse-participant-3-note.docx).
 
 Подробная документация по базе данных находится в [docs/database/contract.md](docs/database/contract.md), [docs/database/reports.md](docs/database/reports.md) и [docs/database/setup.md](docs/database/setup.md).

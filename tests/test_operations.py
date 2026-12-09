@@ -207,7 +207,8 @@ class OperationTest(unittest.TestCase):
         self.error('W0002', self.db, "UPDATE issue_requests SET status='APPROVED'")
         self.db.execute("UPDATE issue_requests SET status='SUBMITTED'")
         self.db.execute("UPDATE issue_requests SET status='REJECTED'")
-        self.db.execute("UPDATE issue_requests SET number='Q2'")
+        self.db.execute("UPDATE issue_requests SET created_at=created_at")
+        self.error('W0002', self.db, "UPDATE issue_requests SET number='Q2'")
         self.assertTrue(
             self.db.execute('SELECT submitted_at <= rejected_at AS ordered FROM issue_requests').fetchone()[
                 'ordered'

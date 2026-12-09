@@ -43,7 +43,8 @@ def measure(conn, name, params, runs, output, phase):
 def run_benchmark(conn, output, size, seed, runs):
     schema = f'warehouse_bench_{uuid4().hex}'
     try:
-        migrate(conn, schema)
+        # Measure the baseline before the report-index migration.
+        migrate(conn, schema, target=6)
         conn.execute('SET jit = off')
         conn.execute('SET max_parallel_workers_per_gather = 0')
         conn.execute("SET work_mem = '16MB'")

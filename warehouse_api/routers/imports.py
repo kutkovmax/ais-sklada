@@ -24,6 +24,19 @@ def _row_error(row_num: int, field: str, reason: str) -> dict[str, Any]:
     return {'row': row_num, 'field': field, 'reason': reason}
 
 
+def _csv_rows(text: str):
+    reader = csv.reader(io.StringIO(text, newline=''), delimiter=',', strict=True)
+    try:
+        yield from reader
+    except csv.Error as exc:
+        raise ApiError(
+            status_code=422,
+            code='CSV_INVALID_FORMAT',
+            message='Некорректный формат CSV.',
+            details=[_row_error(max(1, reader.line_num), 'row', str(exc))],
+        ) from exc
+
+
 @router.post(
     '/receipts-csv',
     response_model=CsvImportResponse,
@@ -59,7 +72,10 @@ async def import_receipts_csv(
             message='Файл должен быть в кодировке UTF-8.',
         ) from exc
 
-    reader = csv.reader(io.StringIO(text, newline=''), delimiter=',')
+    if '\x00' in text:
+        raise ApiError(status_code=422, code='CSV_INVALID_FORMAT', message='CSV содержит нулевой символ.')
+
+    reader = _csv_rows(text)
     try:
         raw_header = next(reader)
     except StopIteration:
@@ -96,7 +112,7 @@ async def import_receipts_csv(
     errors: list[dict[str, Any]] = []
 
     for row_num, row in enumerate(reader, start=2):
-        if len(parsed_rows) + 1 > settings.csv_max_rows:
+        if row_num - 1 > settings.csv_max_rows:
             raise ApiError(
                 status_code=422,
                 code='CSV_TOO_MANY_ROWS',

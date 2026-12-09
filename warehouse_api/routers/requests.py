@@ -7,6 +7,7 @@ from psycopg import sql
 from ..db import Database
 from ..errors import ApiError, map_pg_error
 from ..schemas import (
+    DraftHeaderPatch,
     IssueDetail,
     IssueRequestCreate,
     IssueRequestDetail,
@@ -25,6 +26,8 @@ from ..security import (
     require_roles,
 )
 from .issues import load_issue_detail
+
+from .collections import CollectionQuery
 
 router = APIRouter(prefix='/api/v1/requests', tags=['Заявки на отпуск'])
 
@@ -75,6 +78,7 @@ def list_requests(
     shop_id: int | None = Query(default=None, gt=0, description='Фильтр по ID цеха'),
     user: AuthenticatedUser = Depends(get_current_user),
     db: Database = Depends(get_db),
+    page: CollectionQuery = Depends(),
 ) -> list[IssueRequestSummary]:
     clauses: list[str] = []
     params: dict[str, object] = {}
@@ -96,6 +100,10 @@ def list_requests(
         clauses.append('status = %(status)s')
         params['status'] = status_filter
 
+    page_sql = page.sql(
+        {'id': 'request_id', 'number': 'request_number', 'status': 'status', 'created_at': 'created_at'},
+        'id', 'request_id', descending=True,
+    )
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
     query = f'''
         SELECT request_id, request_number, shop_id, shop_name, status,
@@ -103,10 +111,10 @@ def list_requests(
                issue_id, issue_number, posted_at
         FROM v_issue_request_progress
         {where_sql}
-        ORDER BY request_id DESC
+        {page_sql}
     '''
     with db.connection() as conn:
-        rows = conn.execute(query, params or None).fetchall()
+        rows = conn.execute(query, {**params, **page.params()}).fetchall()
     return [IssueRequestSummary.model_validate(r) for r in rows]
 
 
@@ -170,6 +178,58 @@ def get_request(
         raise ApiError(status_code=404, code='NOT_FOUND', message='Заявка не найдена.')
     _assert_shop_access(user, detail.shop_id)
     return detail
+
+
+def _lock_draft_header(conn: psycopg.Connection, request_id: int, user: AuthenticatedUser) -> None:
+    header = conn.execute(
+        'SELECT status, shop_id FROM issue_requests WHERE id = %s FOR NO KEY UPDATE',
+        (request_id,),
+    ).fetchone()
+    if header is None:
+        raise ApiError(status_code=404, code='NOT_FOUND', message='Заявка не найдена.')
+    _assert_shop_access(user, header['shop_id'])
+    if header['status'] != 'DRAFT':
+        raise ApiError(
+            status_code=409,
+            code='INVALID_DOCUMENT_STATE',
+            message='Изменять или удалять можно только черновик заявки.',
+            sqlstate='W0002',
+        )
+
+
+@router.patch('/{request_id}', response_model=IssueRequestDetail, summary='Изменить номер черновика заявки')
+def update_request_header(
+    request_id: int,
+    payload: DraftHeaderPatch,
+    user: AuthenticatedUser = Depends(require_roles(Role.SHOP_EMPLOYEE)),
+    db: Database = Depends(get_db),
+) -> IssueRequestDetail:
+    def _op(conn: psycopg.Connection) -> tuple[IssueRequestDetail, str]:
+        _lock_draft_header(conn, request_id, user)
+        conn.execute('UPDATE issue_requests SET number = %s WHERE id = %s', (payload.number, request_id))
+        detail = _load_request_detail(conn, request_id)
+        assert detail is not None
+        return detail, conn.info.user
+
+    detail, db_actor = db.run_tx(_op)
+    log_app_action(user, 'request.update_draft', db_actor=db_actor, entity='issue_requests', entity_id=request_id)
+    return detail
+
+
+@router.delete('/{request_id}', status_code=status.HTTP_204_NO_CONTENT, summary='Удалить черновик заявки')
+def delete_request(
+    request_id: int,
+    user: AuthenticatedUser = Depends(require_roles(Role.SHOP_EMPLOYEE)),
+    db: Database = Depends(get_db),
+) -> None:
+    def _op(conn: psycopg.Connection) -> str:
+        _lock_draft_header(conn, request_id, user)
+        conn.execute('DELETE FROM issue_request_lines WHERE request_id = %s', (request_id,))
+        conn.execute('DELETE FROM issue_requests WHERE id = %s', (request_id,))
+        return conn.info.user
+
+    db_actor = db.run_tx(_op)
+    log_app_action(user, 'request.delete_draft', db_actor=db_actor, entity='issue_requests', entity_id=request_id)
 
 
 @router.put(

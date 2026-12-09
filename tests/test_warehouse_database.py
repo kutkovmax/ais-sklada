@@ -25,7 +25,7 @@ class WarehouseDatabaseTest(unittest.TestCase):
         migrate(cls.conn, cls.schema, 3)
         cls.version_three = cls.snapshot()
         migrate(cls.conn, cls.schema)
-        cls.version_four = cls.snapshot()
+        cls.after_upgrade = cls.snapshot()
         for row in control().rows['materials']:
             cls.conn.execute('UPDATE materials SET min_stock = %s WHERE id = %s', (row[-1], row[0]))
 
@@ -45,7 +45,7 @@ class WarehouseDatabaseTest(unittest.TestCase):
         return self.conn.execute(read_sql('reports', name), params or None).fetchall()
 
     def test_migration_on_populated_schema(self):
-        self.assertEqual(self.version_three, self.version_four)
+        self.assertEqual(self.version_three, self.after_upgrade)
         self.assertEqual(self.before, self.after)
         self.assertEqual(self.default_thresholds, [{'min_stock': Decimal('0.000')}] * 3)
         with self.assertRaises(errors.CheckViolation):
@@ -53,7 +53,7 @@ class WarehouseDatabaseTest(unittest.TestCase):
         with self.assertRaises(errors.CheckViolation):
             self.conn.execute("UPDATE materials SET min_stock = 'NaN' WHERE sku = 'ROD'")
         migrate(self.conn, self.schema)
-        self.assertEqual(self.conn.execute('SELECT count(*) AS n FROM schema_migrations').fetchone()['n'], 5)
+        self.assertEqual(self.conn.execute('SELECT count(*) AS n FROM schema_migrations').fetchone()['n'], 7)
 
     def test_stock_by_sku(self):
         self.assertEqual(self.report('stock_by_sku', sku='ROD'), [dict(

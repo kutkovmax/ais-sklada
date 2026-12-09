@@ -11,7 +11,9 @@ from .security import hash_password
 
 
 def default_demo_users() -> list[dict[str, str | None]]:
-    default_pw = os.environ.get('WAREHOUSE_DEMO_PASSWORD', 'DemoPass123!')
+    default_pw = os.environ.get('WAREHOUSE_DEMO_PASSWORD')
+    if not default_pw:
+        raise ValueError('Укажите WAREHOUSE_DEMO_PASSWORD для создания демо-пользователей.')
     return [
         {
             'username': 'storekeeper',
@@ -119,10 +121,10 @@ def seed_catalogs(conn) -> dict[str, int]:
     return inserted
 
 
-def seed_users(conn, users: list[dict[str, str | None]] | None = None) -> int:
-    """Idempotently create application users with scrypt password hashes."""
-    created = 0
-    for spec in users or default_demo_users():
+def seed_users(conn, users: list[dict[str, str | None]] | None = None, *, rotate_passwords: bool = False) -> int:
+    """Create demo users and optionally rotate passwords for matching accounts."""
+    written = 0
+    for spec in default_demo_users() if users is None else users:
         shop_id = None
         if spec['shop_code'] is not None:
             row = conn.execute(
@@ -135,7 +137,9 @@ def seed_users(conn, users: list[dict[str, str | None]] | None = None) -> int:
             '''
             INSERT INTO app_users (username, password_hash, full_name, role, shop_id)
             VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (username) DO NOTHING
+            ON CONFLICT (username) DO UPDATE SET password_hash = excluded.password_hash
+            WHERE %s AND app_users.role = excluded.role
+              AND app_users.shop_id IS NOT DISTINCT FROM excluded.shop_id
             ''',
             (
                 spec['username'],
@@ -143,10 +147,11 @@ def seed_users(conn, users: list[dict[str, str | None]] | None = None) -> int:
                 spec['full_name'],
                 spec['role'],
                 shop_id,
+                rotate_passwords,
             ),
         )
-        created += cur.rowcount
-    return created
+        written += cur.rowcount
+    return written
 
 
 def main() -> int:
@@ -157,15 +162,29 @@ def main() -> int:
         action='store_true',
         help='Only seed app_users (useful for existing warehouse_fixture_* schemas)',
     )
+    parser.add_argument(
+        '--rotate-demo-passwords',
+        action='store_true',
+        help='Update passwords for existing demo usernames with matching roles and shops',
+    )
     args = parser.parse_args()
+    try:
+        users = default_demo_users()
+    except ValueError as exc:
+        parser.error(str(exc))
 
     with connect() as conn:
         set_schema(conn, args.schema)
         with conn.transaction():
             catalog_counts = {} if args.users_only else seed_catalogs(conn)
-            users_created = seed_users(conn)
+            users_written = seed_users(conn, users, rotate_passwords=args.rotate_demo_passwords)
 
-    print(json.dumps({'schema': args.schema, 'catalogs_inserted': catalog_counts, 'users_inserted': users_created}, indent=2, ensure_ascii=False))
+    user_count_key = 'users_inserted_or_rotated' if args.rotate_demo_passwords else 'users_inserted'
+    print(json.dumps({
+        'schema': args.schema,
+        'catalogs_inserted': catalog_counts,
+        user_count_key: users_written,
+    }, indent=2, ensure_ascii=False))
     return 0
 
 

@@ -9,7 +9,7 @@ set -eu
 : "${WAREHOUSE_API_USER:=warehouse_api}"
 : "${WAREHOUSE_API_PASSWORD:?WAREHOUSE_API_PASSWORD must be set}"
 : "${WAREHOUSE_SCHEMA:=warehouse}"
-: "${WAREHOUSE_SEED_DEMO:=true}"
+: "${WAREHOUSE_SEED_DEMO:=false}"
 
 export PGHOST="$POSTGRES_HOST"
 export PGPORT="$POSTGRES_PORT"

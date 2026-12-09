@@ -7,6 +7,7 @@ from psycopg import sql
 from ..db import Database
 from ..errors import ApiError, map_pg_error
 from ..schemas import (
+    DraftHeaderPatch,
     ReceiptCreate,
     ReceiptDetail,
     ReceiptLineCreate,
@@ -16,6 +17,8 @@ from ..schemas import (
     ReceiptSummary,
 )
 from ..security import AuthenticatedUser, Role, get_db, log_app_action, require_roles
+
+from .collections import CollectionQuery
 
 router = APIRouter(prefix='/api/v1/receipts', tags=['Приходные документы'])
 
@@ -56,6 +59,7 @@ def list_receipts(
     number: str | None = Query(default=None, description='Точный фильтр по номеру прихода'),
     _user: AuthenticatedUser = Depends(require_roles(*READ_ROLES)),
     db: Database = Depends(get_db),
+    page: CollectionQuery = Depends(),
 ) -> list[ReceiptSummary]:
     clauses: list[str] = []
     params: dict[str, object] = {}
@@ -65,16 +69,20 @@ def list_receipts(
     if number is not None:
         clauses.append('r.number = %(number)s')
         params['number'] = number
+    page_sql = page.sql(
+        {'id': 'r.id', 'number': 'r.number', 'status': 'r.status', 'created_at': 'r.created_at'},
+        'id', 'r.id', descending=True,
+    )
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
     query = f'''
         SELECT r.id, r.number, r.status, r.created_at, r.posted_at,
                (SELECT count(*) FROM receipt_lines rl WHERE rl.receipt_id = r.id) AS line_count
         FROM receipts r
         {where_sql}
-        ORDER BY r.id DESC
+        {page_sql}
     '''
     with db.connection() as conn:
-        rows = conn.execute(query, params or None).fetchall()
+        rows = conn.execute(query, {**params, **page.params()}).fetchall()
     return [ReceiptSummary.model_validate(r) for r in rows]
 
 
@@ -129,6 +137,57 @@ def get_receipt(
     if detail is None:
         raise ApiError(status_code=404, code='NOT_FOUND', message='Приходный документ не найден.')
     return detail
+
+
+def _lock_draft_header(conn: psycopg.Connection, receipt_id: int) -> None:
+    header = conn.execute(
+        'SELECT status FROM receipts WHERE id = %s FOR NO KEY UPDATE',
+        (receipt_id,),
+    ).fetchone()
+    if header is None:
+        raise ApiError(status_code=404, code='NOT_FOUND', message='Приходный документ не найден.')
+    if header['status'] != 'DRAFT':
+        raise ApiError(
+            status_code=409,
+            code='INVALID_DOCUMENT_STATE',
+            message='Изменять или удалять можно только черновик прихода.',
+            sqlstate='W0002',
+        )
+
+
+@router.patch('/{receipt_id}', response_model=ReceiptDetail, summary='Изменить номер черновика прихода')
+def update_receipt_header(
+    receipt_id: int,
+    payload: DraftHeaderPatch,
+    user: AuthenticatedUser = Depends(require_roles(Role.STOREKEEPER)),
+    db: Database = Depends(get_db),
+) -> ReceiptDetail:
+    def _op(conn: psycopg.Connection) -> tuple[ReceiptDetail, str]:
+        _lock_draft_header(conn, receipt_id)
+        conn.execute('UPDATE receipts SET number = %s WHERE id = %s', (payload.number, receipt_id))
+        detail = _load_receipt_detail(conn, receipt_id)
+        assert detail is not None
+        return detail, conn.info.user
+
+    detail, db_actor = db.run_tx(_op)
+    log_app_action(user, 'receipt.update_draft', db_actor=db_actor, entity='receipts', entity_id=receipt_id)
+    return detail
+
+
+@router.delete('/{receipt_id}', status_code=status.HTTP_204_NO_CONTENT, summary='Удалить черновик прихода')
+def delete_receipt(
+    receipt_id: int,
+    user: AuthenticatedUser = Depends(require_roles(Role.STOREKEEPER)),
+    db: Database = Depends(get_db),
+) -> None:
+    def _op(conn: psycopg.Connection) -> str:
+        _lock_draft_header(conn, receipt_id)
+        conn.execute('DELETE FROM receipt_lines WHERE receipt_id = %s', (receipt_id,))
+        conn.execute('DELETE FROM receipts WHERE id = %s', (receipt_id,))
+        return conn.info.user
+
+    db_actor = db.run_tx(_op)
+    log_app_action(user, 'receipt.delete_draft', db_actor=db_actor, entity='receipts', entity_id=receipt_id)
 
 
 @router.put(

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
+import secrets
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -18,7 +20,7 @@ from warehouse_db.fixtures import BASE, control, load
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TEST_SECRET = 'test-jwt-secret-key-for-warehouse-api-suite-2026'
-DEMO_PASSWORD = 'DemoPass123!'
+DEMO_PASSWORD = secrets.token_urlsafe(24)
 
 
 def _grant_api_role(owner_conn: psycopg.Connection, schema: str, api_dsn: str) -> str:
@@ -63,7 +65,8 @@ class ApiWorkflowTest(unittest.TestCase):
         set_schema(self.owner, self.schema)
         with self.owner.transaction():
             seed_catalogs(self.owner)
-            seed_users(self.owner)
+            with patch.dict(os.environ, {"WAREHOUSE_DEMO_PASSWORD": DEMO_PASSWORD}):
+                seed_users(self.owner)
 
         self.api_dsn = os.environ.get('WAREHOUSE_API_DSN') or os.environ.get('WAREHOUSE_DSN', '')
         self.api_role: str | None = None
@@ -109,6 +112,98 @@ class ApiWorkflowTest(unittest.TestCase):
         self.assertEqual(me.status_code, 200)
         self.assertEqual(me.json()['username'], 'storekeeper')
         self.assertEqual(me.json()['role'], 'STOREKEEPER')
+
+    def test_demo_password_requires_configuration_and_can_rotate(self):
+        with patch.dict(os.environ, {'WAREHOUSE_DEMO_PASSWORD': ''}):
+            with self.assertRaises(ValueError):
+                seed_users(self.owner)
+        new_password = secrets.token_urlsafe(24)
+        with patch.dict(os.environ, {'WAREHOUSE_DEMO_PASSWORD': new_password}):
+            self.assertEqual(seed_users(self.owner), 0)
+            self._login('storekeeper')
+            self.assertGreater(seed_users(self.owner, rotate_passwords=True), 0)
+        self._login('storekeeper', new_password)
+        old_login = self.client.post('/api/v1/auth/login', json={
+            'username': 'storekeeper', 'password': DEMO_PASSWORD,
+        })
+        self.assertEqual(old_login.status_code, 401)
+
+    def test_collection_pagination_and_catalog_crud(self):
+        head = self._login('head')
+        store = self._login('storekeeper')
+        root = '/api/v1/materials'
+        baseline = self.client.get(root, headers=head).json()
+        response = self.client.get(root, params={
+            'limit': 1, 'offset': 1, 'sort_by': 'sku', 'sort_order': 'desc',
+        }, headers=head)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), list(reversed(baseline))[1:2])
+        for params in ({'limit': 0}, {'offset': -1}, {'sort_by': 'unknown'}):
+            self.assertEqual(self.client.get(root, params=params, headers=head).status_code, 422)
+
+        material = baseline[0]
+        specs = [
+            (root, {'sku': 'NEW', 'name': 'Пробный', 'category_id': material['category_id'],
+                    'unit_id': material['unit_id'], 'min_stock': '0.000'}, {'name': 'Изменённый'}),
+            ('/api/v1/locations', {'address': 'X-01'}, {'is_active': False}),
+            ('/api/v1/shops', {'code': 'NEW', 'name': 'Пробный цех'}, {'name': 'Изменённый цех'}),
+        ]
+        for path, payload, changes in specs:
+            with self.subTest(path=path):
+                self.assertEqual(self.client.post(path, headers=store, json=payload).status_code, 403)
+                response = self.client.post(path, headers=head, json=payload)
+                self.assertEqual(response.status_code, 201, response.text)
+                item_url = f'{path}/{response.json()["id"]}'
+                self.assertEqual(self.client.get(item_url, headers=head).json(), response.json())
+                update = {**payload, **changes}
+                update.pop('unit_id', None)
+                response = self.client.put(item_url, headers=head, json=update)
+                self.assertEqual(response.status_code, 200, response.text)
+                for field, value in changes.items():
+                    self.assertEqual(response.json()[field], value)
+                self.assertEqual(self.client.delete(item_url, headers=head).status_code, 204)
+                self.assertEqual(self.client.get(item_url, headers=head).status_code, 404)
+
+    def test_draft_header_crud_and_csv_format_errors(self):
+        store = self._login('storekeeper')
+        mech = self._login('shop_mech')
+        asm = self._login('shop_asm')
+        material_id = self.client.get('/api/v1/materials?sku=ROD', headers=store).json()[0]['id']
+        location_id = self.client.get('/api/v1/locations', headers=store).json()[0]['id']
+        line = {'material_id': material_id, 'quantity': '1.000'}
+        cases = [
+            ('/api/v1/receipts', store, {**line, 'location_id': location_id}, 'id', 'number', 'post'),
+            ('/api/v1/requests', mech, line, 'request_id', 'request_number', 'submit'),
+        ]
+        for root, headers, payload, id_key, number_key, action in cases:
+            with self.subTest(root=root):
+                response = self.client.post(root, headers=headers, json={'number': 'A', 'lines': [payload]})
+                self.assertEqual(response.status_code, 201, response.text)
+                url = f'{root}/{response.json()[id_key]}'
+                if action == 'submit':
+                    self.assertEqual(self.client.patch(url, headers=asm, json={'number': 'B'}).status_code, 403)
+                    self.assertEqual(self.client.delete(url, headers=asm).status_code, 403)
+                response = self.client.patch(url, headers=headers, json={'number': 'B'})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()[number_key], 'B')
+                self.assertEqual(len(response.json()['lines']), 1)
+                self.assertEqual(self.client.delete(url, headers=headers).status_code, 204)
+                self.assertEqual(self.client.get(url, headers=headers).status_code, 404)
+                response = self.client.post(root, headers=headers, json={'number': 'B', 'lines': [payload]})
+                self.assertEqual(response.status_code, 201, response.text)
+                url = f'{root}/{response.json()[id_key]}'
+                self.assertEqual(self.client.post(f'{url}/{action}', headers=headers).status_code, 200)
+                self.assertEqual(self.client.patch(url, headers=headers, json={'number': 'C'}).status_code, 409)
+                self.assertEqual(self.client.delete(url, headers=headers).status_code, 409)
+
+        csv_header = 'receipt_number,sku,location_address,quantity\n'
+        for row in ('X' * 131073 + ',ROD,ADDR,1\n', '"unterminated', 'A,ROD,ADDR,1\x00'):
+            response = self.client.post(
+                '/api/v1/imports/receipts-csv', headers=store,
+                files={'file': ('bad.csv', (csv_header + row).encode(), 'text/csv')},
+            )
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertEqual(response.json()['error']['code'], 'CSV_INVALID_FORMAT')
 
     def test_full_warehouse_scenario_csv_to_issue_and_reconcile(self):
         store_h = self._login('storekeeper')
@@ -565,7 +660,8 @@ class ApiReportsTest(unittest.TestCase):
         set_schema(cls.owner, cls.schema)
         load(cls.owner, control(), legacy=False)
         with cls.owner.transaction():
-            seed_users(cls.owner)
+            with patch.dict(os.environ, {"WAREHOUSE_DEMO_PASSWORD": DEMO_PASSWORD}):
+                seed_users(cls.owner)
 
         api_dsn = os.environ.get('WAREHOUSE_API_DSN') or os.environ.get('WAREHOUSE_DSN', '')
         if os.environ.get('WAREHOUSE_API_DSN'):

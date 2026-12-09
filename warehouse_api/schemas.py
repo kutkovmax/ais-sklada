@@ -38,6 +38,14 @@ OptionalDecimalStr = Annotated[
 
 
 def parse_positive_numeric_18_3(value: Any) -> Decimal:
+    return _parse_numeric_18_3(value, allow_zero=False)
+
+
+def parse_nonnegative_numeric_18_3(value: Any) -> Decimal:
+    return _parse_numeric_18_3(value, allow_zero=True)
+
+
+def _parse_numeric_18_3(value: Any, *, allow_zero: bool) -> Decimal:
     if isinstance(value, bool):
         raise ValueError('Количество должно быть числом, а не булевым значением')
     if isinstance(value, Decimal):
@@ -61,8 +69,9 @@ def parse_positive_numeric_18_3(value: Any) -> Decimal:
 
     if not dec.is_finite():
         raise ValueError('Количество должно быть конечным числом')
-    if dec <= 0:
-        raise ValueError('Количество должно быть строго больше нуля')
+    if dec < 0 or (dec == 0 and not allow_zero):
+        message = 'Количество должно быть неотрицательным' if allow_zero else 'Количество должно быть строго больше нуля'
+        raise ValueError(message)
     if dec > MAX_NUMERIC_18_3:
         raise ValueError('Количество превышает допустимый предел numeric(18,3)')
     quantized = dec.quantize(QUANT_3)
@@ -81,6 +90,8 @@ PositiveQuantity = Annotated[
 
 def validate_non_empty_text(value: str) -> str:
     stripped = value.strip()
+    if '\x00' in stripped:
+        raise ValueError('Поле не может содержать нулевой символ')
     if not stripped:
         raise ValueError('Поле не может быть пустым')
     return stripped
@@ -129,6 +140,28 @@ class TokenResponse(BaseModel):
 
 
 # --- Catalogs & Stock ---
+
+
+class MaterialUpdate(ApiModel):
+    sku: NonEmptyText
+    name: NonEmptyText
+    category_id: int = Field(gt=0)
+    min_stock: Annotated[Decimal, BeforeValidator(parse_nonnegative_numeric_18_3)] = Decimal(0)
+    is_active: bool = True
+
+
+class MaterialCreate(MaterialUpdate):
+    unit_id: int = Field(gt=0)
+
+
+class LocationWrite(ApiModel):
+    address: NonEmptyText
+    is_active: bool = True
+
+
+class ShopWrite(ApiModel):
+    code: NonEmptyText
+    name: NonEmptyText
 
 
 class MaterialItem(BaseModel):
@@ -182,6 +215,10 @@ class ReceiptLinePatch(ApiModel):
     material_id: int | None = Field(default=None, gt=0)
     location_id: int | None = Field(default=None, gt=0)
     quantity: PositiveQuantity | None = None
+
+
+class DraftHeaderPatch(ApiModel):
+    number: NonEmptyText
 
 
 class ReceiptCreate(ApiModel):

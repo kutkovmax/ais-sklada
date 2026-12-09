@@ -10,6 +10,8 @@ from ..errors import ApiError
 from ..schemas import IssueAllocationItem, IssueDetail, IssueLineBreakdown, IssueSummary
 from ..security import AuthenticatedUser, Role, get_current_user, get_db
 
+from .collections import CollectionQuery
+
 router = APIRouter(prefix='/api/v1/issues', tags=['Отпуски и разбивка по партиям'])
 
 
@@ -101,6 +103,7 @@ def list_issues(
     request_id: int | None = Query(default=None, gt=0, description='Фильтр по ID заявки'),
     user: AuthenticatedUser = Depends(get_current_user),
     db: Database = Depends(get_db),
+    page: CollectionQuery = Depends(),
 ) -> list[IssueSummary]:
     clauses: list[str] = []
     params: dict[str, object] = {}
@@ -111,6 +114,10 @@ def list_issues(
         clauses.append('i.request_id = %(request_id)s')
         params['request_id'] = request_id
 
+    page_sql = page.sql(
+        {'id': 'i.id', 'number': 'i.number', 'posted_at': 'i.posted_at'},
+        'id', 'i.id', descending=True,
+    )
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ''
     query = f'''
         SELECT i.id, i.number, i.request_id, q.number AS request_number,
@@ -119,10 +126,10 @@ def list_issues(
         JOIN issue_requests q ON q.id = i.request_id
         JOIN shops s ON s.id = q.shop_id
         {where_sql}
-        ORDER BY i.id DESC
+        {page_sql}
     '''
     with db.connection() as conn:
-        rows = conn.execute(query, params or None).fetchall()
+        rows = conn.execute(query, {**params, **page.params()}).fetchall()
     return [IssueSummary.model_validate(r) for r in rows]
 
 
