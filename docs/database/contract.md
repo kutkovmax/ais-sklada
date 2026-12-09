@@ -66,3 +66,48 @@ Python передаёт значения кортежем в порядке ар
 API использует psycopg.Error.sqlstate. После ошибки откатите транзакцию перед следующим запросом. Записи operation_audit содержат таблицу, ключ, действие, время, session_user и снимки строки JSONB до и после изменения. Аудит записывается в той же транзакции. Миграция 004 сохраняет исходные поля всех 14 таблиц и начинает историю аудита с момента установки.
 
 Миграции выполняет отдельный доверенный владелец схемы и функций. Роль API должна иметь только права из grant_api.sql, без владения объектами, CREATE в схеме, членства в роли владельца или административных привилегий. SECURITY DEFINER фиксирует search_path на pg_catalog, схеме установки и pg_temp в конце. PUBLIC лишён EXECUTE на добавленные функции. Триггеры и внутренние функции устанавливает владелец.
+
+### Зафиксированные решения интеграции (версия 005 · API, доступ, аудит, CSV)
+
+1. **Прикладные пользователи и аудит.**
+   - Миграция `db/migrations/005_app_users.sql` добавляет таблицу `app_users` (`id`, `username`, `password_hash`, `full_name`, `role`, `shop_id`, `is_active`, `created_at`) с инвариантом `CHECK ((role = 'SHOP_EMPLOYEE') = (shop_id IS NOT NULL))`. Пароли хранятся в виде `scrypt`-хешей (`scrypt$16384$8$1$<salt>$<dk>`).
+   - Роль PostgreSQL `warehouse_api` получает только `SELECT` на `app_users` через `db/maintenance/grant_api.sql`.
+   - Аудит БД (`operation_audit.actor_id`) фиксирует сервисный логин `session_user` (`warehouse_api`), так как FastAPI использует общий пул подключений и всегда передаёт `conn.info.user` в `post_receipt`, `transfer_stock`, `post_issue`. Для курсового проекта этого достаточно на уровне БД; персональная идентичность прикладного пользователя (`app_user_id`, `username`, `role`, `shop_id`) проверяется FastAPI на уровне JWT/БД и записывается в структурированный прикладной журнал аудита (`warehouse_api.audit`).
+
+2. **Матрица доступа «роль → действие → область данных».**
+
+| Роль (`app_users.role`) | Справочники и остатки | Приход и CSV-импорт | Перемещение | Заявки (`issue_requests`) | Отпуск (`issues`) | Отчёты и кэш расхода |
+|---|---|---|---|---|---|---|
+| `SHOP_EMPLOYEE` (привязан к `shop_id`) | Материалы, ячейки, остатки, **только свой цех** | Нет | Нет | Создание/редактирование черновика, подача (`DRAFT → SUBMITTED`), чтение **только своего цеха** | Чтение отпусков и разбивок **только своего цеха** | Нет |
+| `WAREHOUSE_HEAD` | Все справочники и остатки | Чтение | Нет | Чтение всех; согласование (`SUBMITTED → APPROVED`), отклонение (`SUBMITTED → REJECTED`) | Чтение всех | Все 8 SQL-отчётов + `daily-consumption` |
+| `STOREKEEPER` | Все справочники и остатки | Создание/чтение/правка черновиков, CSV-импорт, проведение (`post_receipt`) | Проведение (`transfer_stock`) | Чтение всех | Проведение (`post_issue`), чтение всех | `stock_by_sku`, `below_min_stock`, `approved_queue`, `aged_lots`, `lot_location_history` |
+| `ANALYST` | Все справочники и остатки | Чтение | Нет | Чтение всех | Чтение всех | Все 8 SQL-отчётов + `daily-consumption` |
+
+   - Принадлежность заявки и отпуска цеху проверяется сервером FastAPI при каждом чтении и изменении (попытка доступа к чужому цеху возвращает `403 Forbidden`, код `SHOP_ACCESS_DENIED`).
+
+3. **Формат ошибок API и маппинг `SQLSTATE`.**
+   - Все ошибки API возвращаются в стабильном JSON-формате:
+     ```json
+     {"error": {"code": "<STABLE_CODE>", "message": "<текст>", "sqlstate": "<SQLSTATE|null>", "details": null}}
+     ```
+   - Маппинг `psycopg.Error.sqlstate`:
+     - `W0001` → `409 Conflict` (`INSUFFICIENT_STOCK`)
+     - `W0002` → `404 Not Found` (`NOT_FOUND`) только после подтверждения отсутствия документа в БД, иначе `409 Conflict` (`INVALID_DOCUMENT_STATE`)
+     - `W0003` → `409 Conflict` (`ALREADY_POSTED`), в `details` передаётся URL чтения проведённого документа/отпуска
+     - `W0004` → `422 Unprocessable Entity` (`INVALID_LOCATION`)
+     - `W0005` → `422 Unprocessable Entity` (`INVALID_LOT_OR_MATERIAL`)
+     - `22003` → `422 Unprocessable Entity` (`INVALID_QUANTITY`)
+     - `23505` → `409 Conflict` (`DUPLICATE_RESOURCE`)
+     - `23503` → `422 Unprocessable Entity` (`INVALID_REFERENCE`)
+     - `23514` → `422 Unprocessable Entity` (`CONSTRAINT_VIOLATION`)
+     - `42501` → `403 Forbidden` (`DB_PERMISSION_DENIED`; подробности PostgreSQL пишутся только в серверный лог)
+     - `55P03`, `40P01`, `40001` → после отката выполняются ограниченные повторы всей транзакции (`WAREHOUSE_TX_MAX_RETRIES`, по умолчанию 3), при исчерпании — `503 Service Unavailable` (`TRANSIENT_CONFLICT`)
+
+4. **Формат и правила пакетного CSV-импорта (`POST /api/v1/imports/receipts-csv`).**
+   - Кодировка: `UTF-8` (поддерживается опциональный BOM). Разделитель: запятая `,`.
+   - Обязательные колонки (точный набор): `receipt_number,sku,location_address,quantity`.
+   - Ограничения по умолчанию: размер файла до 5 МиБ (`WAREHOUSE_CSV_MAX_BYTES`), до 10 000 строк (`WAREHOUSE_CSV_MAX_ROWS`).
+   - Количество разбирается как `Decimal`, отклоняются неположительные, нечисловые и не представимые в `numeric(18,3)` без округления значения.
+   - Строки с одинаковым `receipt_number` объединяются в один приходный документ со статусом `DRAFT`; партии, остатки и движения создаются только при последующем вызове `post_receipt`.
+   - Пакет выполняется атомарно в одной транзакции `READ COMMITTED`: любая ошибка валидации (`422`, список `{row, field, reason}`) или повтор существующего `receipt_number` (`409`, `CSV_DUPLICATE_RECEIPT_NUMBER`) откатывает весь пакет целиком.
+
