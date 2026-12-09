@@ -1,0 +1,4 @@
+receipt_number,sku,location_address,quantity
+R-BATCH-001,ROD,А-02-03,60.000
+R-BATCH-001,SHEET,Б-02-03,15.500
+R-BATCH-002,WIRE,А-02-03,25.250
