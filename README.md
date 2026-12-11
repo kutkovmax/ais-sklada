@@ -326,4 +326,4 @@ uvicorn warehouse_api.asgi:app --host 0.0.0.0 --port 8000 --reload
 
 Индивидуальные пояснительные записки доступны для [участника № 1](docs/database/warehouse-db-note.docx), [участника № 2](docs/database/warehouse-participant-2-note.docx) и [участника № 3](docs/database/warehouse-participant-3-note.docx).
 
-Подробная документация по базе данных находится в [docs/database/contract.md](docs/database/contract.md), [docs/database/reports.md](docs/database/reports.md) и [docs/database/setup.md](docs/database/setup.md).
+[Краткое описание предметной области](docs/database/er.md) и [ER-диаграмма (PDF)](docs/database/warehouse-er.pdf) находятся в документации проекта. Подробная документация по базе данных находится в [docs/database/contract.md](docs/database/contract.md), [docs/database/reports.md](docs/database/reports.md) и [docs/database/setup.md](docs/database/setup.md).
